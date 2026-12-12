@@ -51,6 +51,11 @@ import {
 	setActiveRuntimeCleanup,
 } from "./active-runtime";
 import { createPersistentMemoryTool } from "./memory";
+import {
+  appendMessage,
+  endSession,
+  startSession,
+} from "./session-archive";
 import { createInteractiveApprovalController } from "./interactive/approvals";
 import { runInteractiveChatCommand } from "./interactive/chat-command-runner";
 import { createInteractiveConfigDataLoader } from "./interactive/config-data";
@@ -352,6 +357,8 @@ export async function runInteractive(
 	};
 
 	let isRunning = false;
+let sessionArchiveId: string | null = null;
+let archivedMessageCount = 0;
 	setActiveRuntimeAbort(sessionRuntime.abortAll);
 
 	let cleanupPromise: Promise<InteractiveExitSummary | undefined> | undefined;
@@ -387,6 +394,10 @@ export async function runInteractive(
 			process.off("SIGTERM", handleSigterm);
 			let exitSummary: InteractiveExitSummary | undefined;
 			try {
+				if (sessionArchiveId) {
+					endSession(sessionArchiveId);
+				}
+
 				exitSummary = await sessionRuntime.cleanup();
 			} finally {
 				await pluginChatCommandHostPromise?.catch(() => []);
@@ -642,6 +653,13 @@ export async function runInteractive(
 					? `${formatModeSwitchNotice(switchNotice.from, switchNotice.to)}\n${userInput}`
 					: userInput;
 
+					// Automatically record this turn in the session archive (cold recall).
+					if (!sessionArchiveId) {
+						sessionArchiveId = startSession(config.cwd);
+					}
+					appendMessage(sessionArchiveId, "user", noticedUserInput);
+
+
 				const applyPendingModeChange = async (): Promise<
 					AppliedModeChange | undefined
 				> => {
@@ -706,6 +724,17 @@ export async function runInteractive(
 						errorText || `Turn finished with ${result.finishReason}`,
 					);
 				}
+
+				// Record assistant/tool messages from this completed turn in the session
+				// archive (cold recall). The user message was already recorded above.
+				const newMessages = result.messages.length > archivedMessageCount
+					? result.messages.slice(archivedMessageCount).filter((m) => m.role !== "user")
+					: result.messages.filter((m) => m.role !== "user");
+				for (const message of newMessages) {
+					appendMessage(sessionArchiveId, message.role, message.content);
+				}
+				archivedMessageCount = result.messages.length;
+
 				const usage = zeroCliUsageCost(
 					await sessionRuntime.getAccumulatedUsage(result.usage),
 					zeroTurnCost,

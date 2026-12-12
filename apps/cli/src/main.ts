@@ -673,6 +673,118 @@ export async function runCli(): Promise<void> {
 	registerMemoryCommand("memory-user", "user");
 
 	program
+		.command("session-search")
+		.description("Search past chat sessions for relevant messages (cold recall)")
+		.argument("<query>", "Search query")
+		.option("--limit <n>", "Maximum number of results", "20")
+		.action(async (query: string, opts: { limit?: string }) => {
+			const { searchSessions } = await import("./runtime/session-archive");
+			const matches = searchSessions(query, Number(opts.limit ?? 20));
+			if (matches.length === 0) {
+				io.writeln(`No session matches for: ${query}`);
+				return;
+			}
+			for (const match of matches) {
+				io.writeln(`${match.sessionId} [line ${match.line}] ${match.text}`);
+			}
+		});
+
+	program
+		.command("skill-memory")
+		.description("Manage procedural skills (reusable task procedures)")
+		.argument("[subcommand]", "list | add | search | show | remove | touch")
+		.option("--name <name>", "Skill name (for add/show/remove/touch)")
+		.option("--description <desc>", "Skill description (for add)")
+		.option("--trigger <trigger>", "Trigger keywords (for add)")
+		.option("--steps <steps>", "Skill steps (for add)")
+		.action(async (subcommand: string | undefined, opts: { name?: string; description?: string; trigger?: string; steps?: string }, cmd: Command) => {
+			const {
+				addProceduralSkill,
+				getProceduralSkill,
+				listProceduralSkills,
+				removeProceduralSkill,
+				searchProceduralSkills,
+				touchProceduralSkill,
+			} = await import("./runtime/skill-memory");
+			const sub = (subcommand ?? cmd.args[0] ?? "list").toLowerCase();
+			if (sub === "list") {
+				const skills = listProceduralSkills();
+				if (skills.length === 0) {
+					io.writeln("No procedural skills yet.");
+					return;
+				}
+				for (const skill of skills) {
+					io.writeln(`${skill.name} — ${skill.description}`);
+				}
+				return;
+			}
+			if (sub === "search") {
+				const query = opts.name ?? "";
+				if (!query) {
+					io.writeErr("Provide a query: opencline skill-memory search <query>");
+					ctx.exitCode = 1;
+					return;
+				}
+				const skills = searchProceduralSkills(query);
+				if (skills.length === 0) {
+					io.writeln(`No skills match: ${query}`);
+					return;
+				}
+				for (const skill of skills) {
+					io.writeln(`${skill.name} — ${skill.description}`);
+				}
+				return;
+			}
+			if (!opts.name) {
+				io.writeErr("Provide --name for this subcommand.");
+				ctx.exitCode = 1;
+				return;
+			}
+			if (sub === "add") {
+				if (!opts.description || !opts.steps) {
+					io.writeErr("add requires --description and --steps.");
+					ctx.exitCode = 1;
+					return;
+				}
+				const result = addProceduralSkill({
+					name: opts.name,
+					description: opts.description,
+					trigger: opts.trigger ?? "",
+					steps: opts.steps,
+				});
+				io.writeln(
+					result.added
+						? `Added skill: ${result.slug}`
+						: `Skill already exists: ${result.slug}`,
+				);
+				return;
+			}
+			if (sub === "show") {
+				const skill = getProceduralSkill(opts.name);
+				if (!skill) {
+					io.writeln(`No skill: ${opts.name}`);
+					return;
+				}
+				io.writeln(
+					`# ${skill.name}\n> Trigger: ${skill.trigger}\n\n${skill.steps}`,
+				);
+				return;
+			}
+			if (sub === "touch") {
+				const ok = touchProceduralSkill(opts.name);
+				io.writeln(ok ? `Touched: ${opts.name}` : `No skill: ${opts.name}`);
+				return;
+			}
+			if (sub === "remove") {
+				const ok = removeProceduralSkill(opts.name);
+				io.writeln(ok ? `Removed: ${opts.name}` : `No skill: ${opts.name}`);
+				return;
+			}
+			io.writeErr(`Unknown subcommand: ${sub}`);
+			ctx.exitCode = 1;
+		});
+
+	program
 		.command("hook")
 		.description("Handle a hook payload from stdin")
 		.allowUnknownOption()

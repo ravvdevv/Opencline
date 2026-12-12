@@ -15,13 +15,6 @@
 - The interactive TUI exposes the persistent memory tool in both plan and act modes. Changes are written immediately and appear in the next session's system prompt; there is no separate background review worker or full session-search tool yet.
 - CLI commands: `opencline memory`, `opencline memory-global`, and `opencline memory-user`, supporting `--init`, `--path`, `--clear --yes`, `--add <note>`, and `--search <query>`.
 
-## Verification and known issues
-- Latest successful standalone build command before current memory changes: `bun run apps/cli/script/build.ts --single`.
-- Current focused memory/prompt/mode tests: 29 passed; CLI typecheck and `git diff --check` passed.
-- The Windows standalone smoke tests previously passed version and hub checks. Temporary smoke-test cleanup can warn that a temp directory is locked.
 
 ## Latest improvements
-- `apps/cli/src/runtime/prompt.ts` recognizes Windows drive-letter paths such as `@C:\\Users\\...` in file mentions; prompt tests pass on Windows.
-- `apps/cli/src/runtime/memory.ts` provides scoped memory search and deduplicated note append, exposed through the CLI memory commands.
-- `act.ts` and `yolo.ts` instruct the agent to use a closed coding loop: inspect, implement, test, diagnose, verify the final diff, and report evidence.
-- Token efficiency guidance favors narrow searches, relevant file ranges, batching independent reads, and focused validation without skipping necessary checks.
+- `apps/cli/src/runtime/session-archive.ts` adds a Hermes-style session archive (cold recall): past sessions stored as JSONL under `<clineDir>/data/sessions/`, searchable via `opencline session-search <query>`. Unlike prompt memory (bounded, frozen at session start), sessions persist across sessions for episodic recall.
