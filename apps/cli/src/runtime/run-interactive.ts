@@ -56,6 +56,10 @@ import {
   endSession,
   startSession,
 } from "./session-archive";
+import {
+  captureSkillFromTurn,
+  findMatchingSkills,
+} from "./skill-memory";
 import { createInteractiveApprovalController } from "./interactive/approvals";
 import { runInteractiveChatCommand } from "./interactive/chat-command-runner";
 import { createInteractiveConfigDataLoader } from "./interactive/config-data";
@@ -649,15 +653,24 @@ let archivedMessageCount = 0;
 				// the model sees exactly when the rules changed, instead of only
 				// inferring it from the user_input mode attribute flipping.
 				const switchNotice = modeSwitchNotice.consume();
-				const noticedUserInput = switchNotice
+				let noticedUserInput = switchNotice
 					? `${formatModeSwitchNotice(switchNotice.from, switchNotice.to)}\n${userInput}`
 					: userInput;
 
-					// Automatically record this turn in the session archive (cold recall).
-					if (!sessionArchiveId) {
-						sessionArchiveId = startSession(config.cwd);
-					}
-					appendMessage(sessionArchiveId, "user", noticedUserInput);
+				// Auto-inject matching procedural skill steps into the prompt.
+				const matchingSkills = findMatchingSkills(noticedUserInput);
+				if (matchingSkills.length > 0) {
+					const skillContext = matchingSkills
+						.map((s) => `# Skill: ${s.name}\n> Trigger: ${s.trigger}\n${s.steps}\n`)
+						.join("\n---\n");
+					noticedUserInput = `Here are relevant saved procedures:\n${skillContext}\n\n---\n\nUser request: ${noticedUserInput}`;
+				}
+
+				// Automatically record this turn in the session archive (cold recall).
+				if (!sessionArchiveId) {
+					sessionArchiveId = startSession(config.cwd);
+				}
+				appendMessage(sessionArchiveId, "user", noticedUserInput);
 
 
 				const applyPendingModeChange = async (): Promise<
@@ -734,6 +747,15 @@ let archivedMessageCount = 0;
 					appendMessage(sessionArchiveId, message.role, message.content);
 				}
 				archivedMessageCount = result.messages.length;
+
+				// Auto-capture procedural skills from tool usage in this turn.
+				const newAssistantMessages = result.messages.filter(
+					(m) => m.role === "assistant",
+				);
+				const captured = captureSkillFromTurn(noticedUserInput, newAssistantMessages);
+				if (captured) {
+					writeln(`Auto-captured skill: ${captured.name}`);
+				}
 
 				const usage = zeroCliUsageCost(
 					await sessionRuntime.getAccumulatedUsage(result.usage),

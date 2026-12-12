@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { resolveClineDataDir } from "@cline/shared/storage";
+import type { MessageWithMetadata } from "@cline/shared";
 
 /**
  * Procedural skill memory — Hermes-style self-improving layer.
@@ -216,4 +217,76 @@ export function searchProceduralSkills(
     .filter(({ score }) => score > 0)
     .sort((a, b) => b.score - a.score || a.skill.name.localeCompare(b.skill.name));
   return scored.slice(0, Math.max(1, limit)).map(({ skill }) => skill);
+}
+
+/** Check if any trigger term from a skill appears in the input text. */
+export function skillTriggerMatches(skill: ProceduralSkill, input: string): boolean {
+  const normalized = input.toLowerCase();
+  const terms = skill.trigger.toLowerCase().split(/\s+/).filter(Boolean);
+  return terms.length > 0 && terms.some((term) => normalized.includes(term));
+}
+
+/** Find all skills whose triggers match the input text. */
+export function findMatchingSkills(input: string): ProceduralSkill[] {
+  return listProceduralSkills().filter((skill) => skillTriggerMatches(skill, input));
+}
+
+/** Extract tool-use steps from assistant messages for auto-capture. */
+export function extractToolSteps(messages: MessageWithMetadata[]): string[] {
+  const steps: string[] = [];
+  let stepIndex = 0;
+  for (const message of messages) {
+    if (message.role !== "assistant") continue;
+    const content = message.content;
+    if (typeof content === "string") continue;
+    for (const block of content) {
+      if (block.type === "tool_use") {
+        stepIndex++;
+        const inputStr = JSON.stringify(block.input ?? {});
+        const truncated = inputStr.length > 120 ? inputStr.slice(0, 120) + "…" : inputStr;
+        steps.push(`${stepIndex}. ${block.name}(${truncated})`);
+      }
+    }
+  }
+  return steps;
+}
+
+/**
+ * Try to auto-capture a procedural skill from a completed turn.
+ * Returns the saved skill if one was created, null otherwise.
+ */
+export function captureSkillFromTurn(
+  userInput: string,
+  messages: MessageWithMetadata[],
+): ProceduralSkill | null {
+  const toolSteps = extractToolSteps(messages);
+  if (toolSteps.length === 0) return null;
+
+  const name = `Auto-captured: ${userInput.trim().slice(0, 60)}`;
+  const existing = getProceduralSkill(name);
+  if (existing) return existing;
+
+  // Derive trigger keywords from the user input
+  const triggerWords = userInput
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, " ")
+    .split(/\s+/)
+    .filter((w) => w.length > 3)
+    .slice(0, 5)
+    .join(" ");
+
+  try {
+    const result = addProceduralSkill({
+      name,
+      description: `Auto-captured from: ${userInput}`,
+      trigger: triggerWords,
+      steps: toolSteps.join("\n"),
+    });
+    if (result.added) {
+      return getProceduralSkill(result.slug);
+    }
+    return getProceduralSkill(result.slug);
+  } catch {
+    return null;
+  }
 }
