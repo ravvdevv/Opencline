@@ -698,6 +698,7 @@ export async function runCli(): Promise<void> {
 		.option("--trigger <trigger>", "Trigger keywords (for add)")
 		.option("--steps <steps>", "Skill steps (for add)")
 		.action(async (subcommand: string | undefined, opts: { name?: string; description?: string; trigger?: string; steps?: string }, cmd: Command) => {
+		ctx.exitCode = 0;
 			const {
 				addProceduralSkill,
 				getProceduralSkill,
