@@ -657,6 +657,9 @@ let archivedMessageCount = 0;
 					? `${formatModeSwitchNotice(switchNotice.from, switchNotice.to)}\n${userInput}`
 					: userInput;
 
+				// Keep the clean user input for auto-capture (before skill context is injected).
+				const cleanUserInput = userInput;
+
 				// Auto-inject matching procedural skill steps into the prompt.
 				const matchingSkills = findMatchingSkills(noticedUserInput);
 				if (matchingSkills.length > 0) {
@@ -749,10 +752,25 @@ let archivedMessageCount = 0;
 				archivedMessageCount = result.messages.length;
 
 				// Auto-capture procedural skills from tool usage in this turn.
+				// Only capture on successfully completed turns (not aborted/queued).
+				if (result.finishReason !== "completed") {
+					const usage = zeroCliUsageCost(
+						await sessionRuntime.getAccumulatedUsage(result.usage),
+						zeroTurnCost,
+					);
+					return {
+						usage,
+						currentContextSize: getCurrentContextSize(result.messages),
+						iterations: result.iterations,
+						finishReason: result.finishReason,
+						commandOutput,
+					};
+				}
+
 				const newAssistantMessages = result.messages.filter(
 					(m) => m.role === "assistant",
 				);
-				const captured = captureSkillFromTurn(noticedUserInput, newAssistantMessages);
+				const captured = captureSkillFromTurn(cleanUserInput, newAssistantMessages);
 				if (captured) {
 					writeln(`Auto-captured skill: ${captured.name}`);
 				}
