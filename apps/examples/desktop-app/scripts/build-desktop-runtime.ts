@@ -1,4 +1,5 @@
-import { existsSync } from "node:fs";
+import { cpSync, existsSync, readFileSync, rmSync } from "node:fs";
+import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { $ } from "bun";
 import {
@@ -6,6 +7,11 @@ import {
 	installOpenTuiNativeVariants,
 } from "../../../cli/script/compile-binary";
 import { telemetryDefineArgs } from "./telemetry-define-args";
+import {
+	inputListPath,
+	writeDesktopThirdPartyNotices,
+	writeInputList,
+} from "./third-party-notices";
 
 // The desktop app ships two runtime artifacts and no app-specific executable:
 //
@@ -26,7 +32,7 @@ export const DESKTOP_CLI_NAME = "cline-cli";
 export const DESKTOP_BACKEND_BUNDLE = `${BIN_DIR}/desktop-backend/index.js`;
 export const REMOTE_CLI_DIR = `${BIN_DIR}/remote-helpers`;
 
-const resolveTargetTriple = async (): Promise<string> => {
+export const resolveTargetTriple = async (): Promise<string> => {
 	const fromEnv = process.env.TAURI_ENV_TARGET_TRIPLE ?? process.env.TARGET;
 	if (fromEnv?.trim()) {
 		return fromEnv.trim();
@@ -68,11 +74,14 @@ const desktopCliOutfile = (targetTriple: string): string => {
 	return `${BIN_DIR}/${DESKTOP_CLI_NAME}-${targetTriple}${extension}`;
 };
 
+// Every compiled CLI copy (desktop, Linux remotes, both macOS slices) for the notices.
+const cliBundleInputs = new Set<string>();
+
 const compileDesktopCli = async (
 	targetTriple: string,
 	outfile = desktopCliOutfile(targetTriple),
 ): Promise<string> => {
-	await compileCliBinary({
+	const { bundleInputs } = await compileCliBinary({
 		bunTarget: resolveBunCompileTarget(targetTriple),
 		outfile: fileURLToPath(new URL(`../${outfile}`, import.meta.url)),
 		// A packaged app and an SSH session launch the CLI from directories the
@@ -82,10 +91,12 @@ const compileDesktopCli = async (
 		// Bun only trusts its bundled Mozilla roots on macOS/Windows, so TLS to
 		// intranet endpoints signed by a corporate CA (LiteLLM proxies, MITM
 		// firewalls) fails with "unable to get local issuer certificate". Bake
-		// --use-system-ca in so the Hub and the backend running on this runtime
-		// also trust the OS Keychain/cert store, as the npm wrapper does.
+		// --use-system-ca in so the Hub also trusts the OS Keychain/cert store,
+		// as the npm wrapper does. `BUN_BE_BUN=1 cline-cli run` ignores baked-in
+		// flags, so main.rs passes it again when launching the backend.
 		execArgv: ["--use-system-ca"],
 	});
+	for (const input of bundleInputs) cliBundleInputs.add(input);
 	return outfile;
 };
 
@@ -94,8 +105,23 @@ const bundleDesktopBackend = async (): Promise<void> => {
 	// from Finder/the Dock has no OTEL_* env at runtime, so without this the
 	// backend silently ships with telemetry disabled. Verify with
 	// `BUN_BE_BUN=1 cline-cli run <bundle> --telemetry-selfcheck`.
+	// The script runner does not mount the CLI's bunfs. Ship the same runtime
+	// artifact beside the backend, just as npm and VS Code hosts do.
+	const runtime = `${APP_ROOT}/${BIN_DIR}/desktop-backend/plugin-runtime`;
+	rmSync(runtime, { recursive: true, force: true });
+	cpSync(`${REPO_ROOT}/sdk/packages/core/dist/plugin-runtime`, runtime, {
+		recursive: true,
+	});
 	const defines = telemetryDefineArgs();
-	await $`bun build ./sidecar/index.ts --target bun --minify ${defines} --outfile ${DESKTOP_BACKEND_BUNDLE}`;
+	const metafile = inputListPath("backend").replace(/\.json$/, ".meta.json");
+	await $`bun build ./sidecar/index.ts --target bun --minify ${defines} --outfile ${DESKTOP_BACKEND_BUNDLE} --metafile=${metafile}`;
+	const { inputs } = JSON.parse(readFileSync(metafile, "utf8")) as {
+		inputs: Record<string, unknown>;
+	};
+	writeInputList(
+		"backend",
+		Object.keys(inputs).map((input) => resolve(APP_ROOT, input)),
+	);
 };
 
 // Each compiled CLI embeds a full Bun runtime (~100 MB), and both Linux copies
@@ -140,53 +166,6 @@ const buildUniversalMacCli = async (): Promise<void> => {
 	await $`lipo -info ${outfile}`;
 };
 
-// Plugin installs drop their @cline/* dependencies because the host provides
-// them, and the plugin worker resolves those from node_modules beside its
-// bootstrap. Nothing like that exists next to the compiled CLI, so ship
-// self-contained builds there. Splitting keeps one shared copy of the SDK,
-// placed in core so every chunk sits inside a `"type": "module"` package.
-const bundlePluginSdkPackages = async (): Promise<void> => {
-	const outdir = `${BIN_DIR}/extensions/node_modules/@cline`;
-	const packagesRoot = "../../../sdk/packages";
-	const packages = await Promise.all(
-		["sdk", "core", "agents", "llms", "shared"].map(async (name) => {
-			const root = `${packagesRoot}/${name}`;
-			const manifest = (await Bun.file(`${root}/package.json`).json()) as {
-				exports: Record<string, { import: string }>;
-			};
-			// Type-only exports (e.g. @cline/shared/types) have no JS to ship.
-			const exports = Object.fromEntries(
-				Object.entries(manifest.exports)
-					.map(([path, entry]) => [path, entry.import] as const)
-					.filter(([, file]) => existsSync(`${root}/${file}`)),
-			);
-			return { root, name, exports };
-		}),
-	);
-	await $`rm -rf ${outdir}`;
-	const result = await Bun.build({
-		entrypoints: packages.flatMap(({ root, exports }) =>
-			Object.values(exports).map((file) => `${root}/${file}`),
-		),
-		root: packagesRoot,
-		outdir,
-		naming: { chunk: "core/dist/[name]-[hash].[ext]" },
-		target: "node",
-		format: "esm",
-		splitting: true,
-		minify: true,
-	});
-	if (!result.success) {
-		throw new AggregateError(result.logs, "plugin SDK bundle failed");
-	}
-	for (const { name, exports } of packages) {
-		await Bun.write(
-			`${outdir}/${name}/package.json`,
-			JSON.stringify({ name: `@cline/${name}`, type: "module", exports }),
-		);
-	}
-};
-
 const hasOpenTuiNativeVariant = (os: string, arch: string): boolean =>
 	existsSync(`${REPO_ROOT}/node_modules/.bun`) &&
 	[
@@ -202,10 +181,7 @@ const main = async () => {
 	await $`bun run build:sdk`.cwd(REPO_ROOT);
 	process.chdir(APP_ROOT);
 	const targetTriple = await resolveTargetTriple();
-	await $`mkdir -p ${BIN_DIR}/desktop-backend ${REMOTE_CLI_DIR} ${BIN_DIR}/extensions`;
-	// Plugin workers load this bootstrap from disk in the backend and Hub.
-	await $`cp ../../../sdk/packages/core/dist/extensions/plugin-sandbox-bootstrap.js ${BIN_DIR}/extensions/plugin-sandbox-bootstrap.js`;
-	await bundlePluginSdkPackages();
+	await $`mkdir -p ${BIN_DIR}/desktop-backend ${REMOTE_CLI_DIR}`;
 	// Every build cross-compiles the Linux SSH copies (and macOS builds both
 	// architectures), which needs the target platforms' OpenTUI native
 	// packages in addition to the host's.
@@ -229,6 +205,13 @@ const main = async () => {
 		await compileDesktopCli(targetTriple);
 	}
 	await buildRemoteClis();
+	writeInputList("cli", cliBundleInputs);
+	// Tauri requires every bundled resource to exist, `tauri dev` included; the full
+	// build rewrites this once the webview is exported (bun.mts).
+	await writeDesktopThirdPartyNotices({
+		targetTriple,
+		allowMissingInputLists: true,
+	});
 };
 
 if (import.meta.main) {

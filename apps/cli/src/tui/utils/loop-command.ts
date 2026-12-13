@@ -60,10 +60,9 @@ export function getSlashCommandArguments(
 ): string {
 	if (!text) return "";
 	const escaped = commandName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-	const match = new RegExp(
-		`^\\s*/${escaped}\\b[ \\t]*([\\s\\S]*)$`,
-		"i",
-	).exec(text);
+	const match = new RegExp(`^\\s*/${escaped}\\b[ \\t]*([\\s\\S]*)$`, "i").exec(
+		text,
+	);
 	return (match?.[1] ?? "").trim();
 }
 
@@ -136,9 +135,7 @@ export function parseLoopArguments(
 	};
 }
 
-export function parseLoopControl(
-	args: string,
-): "stop" | "status" | undefined {
+export function parseLoopControl(args: string): "stop" | "status" | undefined {
 	const normalized = args.trim().toLowerCase();
 	if (normalized === "stop") return "stop";
 	if (normalized === "status") return "status";

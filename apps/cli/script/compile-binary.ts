@@ -3,13 +3,14 @@ import {
 	copyFileSync,
 	existsSync,
 	mkdirSync,
+	mkdtempSync,
 	readFileSync,
 	realpathSync,
 	rmSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { $ } from "bun";
+import { buildDashboardRuntimeDirectory } from "./dashboard-runtime";
 
 const cliDir = resolve(import.meta.dir, "..");
 const rootDir = resolve(cliDir, "../..");
@@ -26,8 +27,6 @@ const BUILD_TIME_INLINED_ENV_VARS = [
 	"OTEL_LOGS_EXPORTER",
 	"OTEL_METRICS_EXPORTER",
 	"OTEL_TRACES_EXPORTER",
-	"CLINE_TRACE_SAMPLE_PERCENT",
-	"CLINE_TRACE_RECORD_CONTENT",
 	"OTEL_EXPORTER_OTLP_PROTOCOL",
 	"OTEL_EXPORTER_OTLP_ENDPOINT",
 	"OTEL_EXPORTER_OTLP_HEADERS",
@@ -84,18 +83,24 @@ export interface CompileCliBinaryOptions {
 	execArgv?: string[];
 	/**
 	 * Read `.env` / `bunfig.toml` from the launch directory before the CLI
-	 * starts. Bun's default; binaries launched in directories the user did not
-	 * pick (an SSH home, a GUI app's cwd) should turn this off.
+	 * starts. Off unless a caller opts in: the launch directory is whatever
+	 * project the user happens to be in, and its files must not configure the
+	 * CLI (or preload scripts into it) before any of our code runs.
 	 */
 	autoloadLaunchDirectoryConfig?: boolean;
 	/** Windows .ico path, only supported for native Windows builds. */
 	windowsIcon?: string;
 }
 
-/** Compiles the CLI entrypoint into one self-contained executable. */
+/**
+ * Compiles the CLI entrypoint into one self-contained executable. Returns the
+ * bundled source files, which the caller lists in the third-party notices.
+ */
 export async function compileCliBinary(
 	input: CompileCliBinaryOptions,
-): Promise<void> {
+): Promise<{ bundleInputs: string[] }> {
+	const pluginRuntime = join(rootDir, "sdk/packages/core/dist/plugin-runtime");
+	const dashboardRuntime = await buildDashboardRuntimeDirectory();
 	const parserWorker = findOpenTuiParserWorker();
 	const targetOs = input.bunTarget.includes("windows") ? "windows" : "posix";
 	const bunfsRoot = targetOs === "windows" ? "B:/~BUN/root/" : "/$bunfs/root/";
@@ -106,11 +111,17 @@ export async function compileCliBinary(
 
 	// Build to /tmp first so Bun's temp-file rename stays on one filesystem
 	// layer in containerized environments (virtiofs, overlayfs).
+	// On Windows, keep it on the repo's drive: the metafile names inputs relative
+	// to the build cwd, and no relative path reaches another drive (CI checks out
+	// to D: while %TEMP% is on C:).
 	const entrypoint = join(cliDir, "src/index.ts");
-	const scratchRoot = process.platform === "win32" ? tmpdir() : "/tmp";
-	const tmpDir = join(
-		scratchRoot,
-		`cline-build-${input.bunTarget}-${process.pid}`,
+	const scratchRoot =
+		process.platform === "win32"
+			? join(rootDir, "node_modules/.cache")
+			: "/tmp";
+	mkdirSync(scratchRoot, { recursive: true });
+	const tmpDir = mkdtempSync(
+		join(scratchRoot, `cline-build-${input.bunTarget}-`),
 	);
 	const tmpOutfile = join(tmpDir, basename(input.outfile));
 	mkdirSync(tmpDir, { recursive: true });
@@ -118,15 +129,18 @@ export async function compileCliBinary(
 	const previousCwd = process.cwd();
 	process.chdir(scratchRoot);
 	let result: Awaited<ReturnType<typeof Bun.build>>;
+	let bundleInputs: string[];
 	try {
-		const autoload = input.autoloadLaunchDirectoryConfig !== false;
+		const autoload = input.autoloadLaunchDirectoryConfig === true;
 		result = await Bun.build({
 			entrypoints: [entrypoint, parserWorker],
+			root: rootDir,
 			splitting: true,
 			compile: {
 				target: input.bunTarget,
 				outfile: tmpOutfile,
-				// Plugins import SDK packages from disk at runtime; let Bun resolve
+				assets: [pluginRuntime, dashboardRuntime],
+				// Plugins import SDK packages from the runtime tree; let Bun resolve
 				// their package exports without falling back to transpiling the SDK.
 				autoloadPackageJson: true,
 				...(input.execArgv?.length ? { execArgv: input.execArgv } : {}),
@@ -148,29 +162,51 @@ export async function compileCliBinary(
 					: {}),
 			},
 			minify: true,
+			metafile: true,
 			external: ["@anthropic-ai/vertex-sdk"],
 			define: {
 				OTUI_TREE_SITTER_WORKER_PATH: bunfsRoot + parserWorkerPath,
+				// compile.assets keeps each directory tree under its basename.
+				__CLINE_PLUGIN_RUNTIME_DIR__: JSON.stringify(
+					`${bunfsRoot}plugin-runtime`,
+				),
+				__CLINE_DASHBOARD_RUNTIME_DIR__: JSON.stringify(`${bunfsRoot}webview`),
 				// Inline telemetry/OTEL env vars at build time so the compiled
 				// binary ships with production telemetry configuration baked in.
 				...buildInlinedEnvDefines(),
 			},
 			throw: false,
 		});
+		if (!result.success) {
+			for (const log of result.logs) {
+				console.error(log);
+			}
+			throw new Error(`CLI build failed for ${input.bunTarget}`);
+		}
+		// Metafile paths are relative to the build cwd, which is scratchRoot here.
+		bundleInputs = Object.keys(result.metafile?.inputs ?? {}).map((file) =>
+			resolve(file),
+		);
+		const realEntrypoint = realpathSync.native(entrypoint);
+		if (
+			!bundleInputs.some(
+				(file) =>
+					existsSync(file) && realpathSync.native(file) === realEntrypoint,
+			)
+		) {
+			throw new Error(
+				`CLI bundle inputs do not resolve to the source tree (got ${bundleInputs[0]}); third-party notices would omit the CLI's dependencies`,
+			);
+		}
+
+		mkdirSync(dirname(input.outfile), { recursive: true });
+		copyFileSync(tmpOutfile, input.outfile);
+		if (process.platform !== "win32") {
+			chmodSync(input.outfile, 0o755);
+		}
 	} finally {
 		process.chdir(previousCwd);
-	}
-
-	if (!result.success) {
-		for (const log of result.logs) {
-			console.error(log);
-		}
 		rmSync(tmpDir, { recursive: true, force: true });
-		throw new Error(`CLI build failed for ${input.bunTarget}`);
 	}
-
-	mkdirSync(dirname(input.outfile), { recursive: true });
-	copyFileSync(tmpOutfile, input.outfile);
-	chmodSync(input.outfile, 0o755);
-	rmSync(tmpDir, { recursive: true, force: true });
+	return { bundleInputs };
 }

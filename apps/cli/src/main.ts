@@ -155,6 +155,14 @@ export async function runCli(): Promise<void> {
 	const cliArgs = process.argv.slice(2);
 	const isFullTTY =
 		process.stdin.isTTY === true && process.stdout.isTTY === true;
+	// Checked before loading anything from the folder Cline starts in.
+	const confirmWorkspaceTrust = async (cwd?: string): Promise<boolean> => {
+		const { ensureWorkspaceTrusted } = await import("./utils/workspace-trust");
+		return ensureWorkspaceTrusted(
+			resolveWorkspaceRoot(cwd ?? process.cwd()),
+			isFullTTY,
+		);
+	};
 	const configDir = resolveConfigDirArg(cliArgs);
 	const { setClineDir, setHomeDir } = await import("@cline/shared/storage");
 	if (configDir) {
@@ -285,6 +293,20 @@ export async function runCli(): Promise<void> {
 		.allowExcessArguments()
 		.passThroughOptions()
 		.action(async (_opts: unknown, cmd: Command) => {
+			// A refusal below should be JSON too; `--json` after the subcommand
+			// is passed through to it, so it is still in the args here.
+			if (
+				program.opts().json ||
+				cmd.opts().json ||
+				cmd.args.includes("--json")
+			) {
+				setCurrentOutputMode("json");
+			}
+			// `config tools` imports the workspace's plugins to list their tools.
+			if (!(await confirmWorkspaceTrust(program.opts().cwd))) {
+				ctx.exitCode = 1;
+				return;
+			}
 			const realCmd = await createConfigRuntimeCommand();
 			realCmd.setOptionValue("json", cmd.opts().json);
 			await realCmd.parseAsync(cmd.args, { from: "user" });
@@ -587,7 +609,10 @@ export async function runCli(): Promise<void> {
 			.option("--clear", "Clear the memory file (requires --yes)")
 			.option("--yes", "Confirm destructive memory actions")
 			.option("--path", "Print the memory file path")
-			.option("--add <note>", "Add a concise note without duplicating existing entries")
+			.option(
+				"--add <note>",
+				"Add a concise note without duplicating existing entries",
+			)
 			.option("--search <query>", "Search memory for relevant lines")
 			.action(
 				async (
@@ -640,7 +665,9 @@ export async function runCli(): Promise<void> {
 									: `Note already exists in ${result.path}`,
 							);
 						} catch (error) {
-							io.writeErr(error instanceof Error ? error.message : String(error));
+							io.writeErr(
+								error instanceof Error ? error.message : String(error),
+							);
 							ctx.exitCode = 1;
 						}
 						return;
@@ -649,7 +676,9 @@ export async function runCli(): Promise<void> {
 						const matches = searchMemory(scope, opts.search, cwd);
 						io.writeln(
 							matches.length
-								? matches.map((match) => `${match.line}: ${match.text}`).join("\n")
+								? matches
+										.map((match) => `${match.line}: ${match.text}`)
+										.join("\n")
 								: `No matches in ${scope} memory.`,
 						);
 						return;
@@ -674,7 +703,9 @@ export async function runCli(): Promise<void> {
 
 	program
 		.command("session-search")
-		.description("Search past chat sessions for relevant messages (cold recall)")
+		.description(
+			"Search past chat sessions for relevant messages (cold recall)",
+		)
 		.argument("<query>", "Search query")
 		.option("--limit <n>", "Maximum number of results", "20")
 		.action(async (query: string, opts: { limit?: string }) => {
@@ -697,185 +728,241 @@ export async function runCli(): Promise<void> {
 		.option("--description <desc>", "Skill description (for add)")
 		.option("--trigger <trigger>", "Trigger keywords (for add)")
 		.option("--steps <steps>", "Skill steps (for add)")
-		.action(async (subcommand: string | undefined, opts: { name?: string; description?: string; trigger?: string; steps?: string }, cmd: Command) => {
-		ctx.exitCode = 0;
-			const {
-				addProceduralSkill,
-				getProceduralSkill,
-				listProceduralSkills,
-				removeProceduralSkill,
-				searchProceduralSkills,
-				touchProceduralSkill,
-			} = await import("./runtime/skill-memory");
-			const sub = (subcommand ?? cmd.args[0] ?? "list").toLowerCase();
-			if (sub === "list") {
-				const skills = listProceduralSkills();
-				if (skills.length === 0) {
-					io.writeln("No procedural skills yet.");
+		.action(
+			async (
+				subcommand: string | undefined,
+				opts: {
+					name?: string;
+					description?: string;
+					trigger?: string;
+					steps?: string;
+				},
+				cmd: Command,
+			) => {
+				ctx.exitCode = 0;
+				const {
+					addProceduralSkill,
+					getProceduralSkill,
+					listProceduralSkills,
+					removeProceduralSkill,
+					searchProceduralSkills,
+					touchProceduralSkill,
+				} = await import("./runtime/skill-memory");
+				const sub = (subcommand ?? cmd.args[0] ?? "list").toLowerCase();
+				if (sub === "list") {
+					const skills = listProceduralSkills();
+					if (skills.length === 0) {
+						io.writeln("No procedural skills yet.");
+						return;
+					}
+					for (const skill of skills) {
+						io.writeln(`${skill.name} — ${skill.description}`);
+					}
 					return;
 				}
-				for (const skill of skills) {
-					io.writeln(`${skill.name} — ${skill.description}`);
+				if (sub === "search") {
+					const query = opts.name ?? "";
+					if (!query) {
+						io.writeErr(
+							"Provide a query: opencline skill-memory search <query>",
+						);
+						ctx.exitCode = 1;
+						return;
+					}
+					const skills = searchProceduralSkills(query);
+					if (skills.length === 0) {
+						io.writeln(`No skills match: ${query}`);
+						return;
+					}
+					for (const skill of skills) {
+						io.writeln(`${skill.name} — ${skill.description}`);
+					}
+					return;
 				}
-				return;
-			}
-			if (sub === "search") {
-				const query = opts.name ?? "";
-				if (!query) {
-					io.writeErr("Provide a query: opencline skill-memory search <query>");
+				if (!opts.name) {
+					io.writeErr("Provide --name for this subcommand.");
 					ctx.exitCode = 1;
 					return;
 				}
-				const skills = searchProceduralSkills(query);
-				if (skills.length === 0) {
-					io.writeln(`No skills match: ${query}`);
+				if (sub === "add") {
+					if (!opts.description || !opts.steps) {
+						io.writeErr("add requires --description and --steps.");
+						ctx.exitCode = 1;
+						return;
+					}
+					const result = addProceduralSkill({
+						name: opts.name,
+						description: opts.description,
+						trigger: opts.trigger ?? "",
+						steps: opts.steps,
+					});
+					io.writeln(
+						result.added
+							? `Added skill: ${result.slug}`
+							: `Skill already exists: ${result.slug}`,
+					);
 					return;
 				}
-				for (const skill of skills) {
-					io.writeln(`${skill.name} — ${skill.description}`);
-				}
-				return;
-			}
-			if (!opts.name) {
-				io.writeErr("Provide --name for this subcommand.");
-				ctx.exitCode = 1;
-				return;
-			}
-			if (sub === "add") {
-				if (!opts.description || !opts.steps) {
-					io.writeErr("add requires --description and --steps.");
-					ctx.exitCode = 1;
+				if (sub === "show") {
+					const skill = getProceduralSkill(opts.name);
+					if (!skill) {
+						io.writeln(`No skill: ${opts.name}`);
+						return;
+					}
+					io.writeln(
+						`# ${skill.name}\n> Trigger: ${skill.trigger}\n\n${skill.steps}`,
+					);
 					return;
 				}
-				const result = addProceduralSkill({
-					name: opts.name,
-					description: opts.description,
-					trigger: opts.trigger ?? "",
-					steps: opts.steps,
-				});
-				io.writeln(
-					result.added
-						? `Added skill: ${result.slug}`
-						: `Skill already exists: ${result.slug}`,
-				);
-				return;
-			}
-			if (sub === "show") {
-				const skill = getProceduralSkill(opts.name);
-				if (!skill) {
-					io.writeln(`No skill: ${opts.name}`);
+				if (sub === "touch") {
+					const ok = touchProceduralSkill(opts.name);
+					io.writeln(ok ? `Touched: ${opts.name}` : `No skill: ${opts.name}`);
 					return;
 				}
-				io.writeln(
-					`# ${skill.name}\n> Trigger: ${skill.trigger}\n\n${skill.steps}`,
-				);
-				return;
-			}
-			if (sub === "touch") {
-				const ok = touchProceduralSkill(opts.name);
-				io.writeln(ok ? `Touched: ${opts.name}` : `No skill: ${opts.name}`);
-				return;
-			}
-			if (sub === "remove") {
-				const ok = removeProceduralSkill(opts.name);
-				io.writeln(ok ? `Removed: ${opts.name}` : `No skill: ${opts.name}`);
-				return;
-			}
-			io.writeErr(`Unknown subcommand: ${sub}`);
-		});
+				if (sub === "remove") {
+					const ok = removeProceduralSkill(opts.name);
+					io.writeln(ok ? `Removed: ${opts.name}` : `No skill: ${opts.name}`);
+					return;
+				}
+				io.writeErr(`Unknown subcommand: ${sub}`);
+			},
+		);
 	program
 		.command("skill-curator")
-		.description("Curator for procedural skills: status, archive, restore, prune")
-		.argument("[subcommand]", "status | archive | restore | prune | pin | unpin")
+		.description(
+			"Curator for procedural skills: status, archive, restore, prune",
+		)
+		.argument(
+			"[subcommand]",
+			"status | archive | restore | prune | pin | unpin",
+		)
 		.option("--name <name>", "Skill name (for archive/restore/pin/unpin)")
 		.option("--days <n>", "Days of inactivity before stale (default 30)", "30")
 		.option("--max-age <n>", "Max age days for prune (default 90)", "90")
-		.action(async (subcommand: string | undefined, opts: { name?: string; days?: string; "max-age"?: string }, cmd: Command) => {
-			const {
-				getCuratorStatus,
-				listStaleSkills,
-				archiveSkill,
-				restoreSkill,
-				pruneArchivedSkills,
-				STALE_AFTER_DAYS,
-			} = await import("./runtime/skill-memory");
-			ctx.exitCode = 0;
-			const sub = (subcommand ?? cmd.args[0] ?? "status").toLowerCase();
+		.action(
+			async (
+				subcommand: string | undefined,
+				opts: { name?: string; days?: string; "max-age"?: string },
+				cmd: Command,
+			) => {
+				const {
+					getCuratorStatus,
+					listStaleSkills,
+					archiveSkill,
+					restoreSkill,
+					pruneArchivedSkills,
+					STALE_AFTER_DAYS,
+				} = await import("./runtime/skill-memory");
+				ctx.exitCode = 0;
+				const sub = (subcommand ?? cmd.args[0] ?? "status").toLowerCase();
 
-			if (sub === "status") {
-				const status = getCuratorStatus();
-				io.writeln(`Procedural skill curator status:`);
-				io.writeln(`  Total skills: ${status.totalSkills}`);
-				io.writeln(`  Active: ${status.activeSkills}`);
-				io.writeln(`  Stale: ${status.staleSkills}`);
-				io.writeln(`  Archived: ${status.archivedSkills}`);
-				io.writeln(`  Pinned: ${status.pinnedSkills}`);
-				io.writeln(`  Total uses: ${status.totalUses}`);
-				io.writeln(`  Total views: ${status.totalViews}`);
-				if (status.mostUsed) {
-					io.writeln(`  Most used: ${status.mostUsed.name} (${status.mostUsed.useCount}x)`);
-				}
-				if (status.staleList.length > 0) {
-					io.writeln(`  Stale skills (idle >= ${STALE_AFTER_DAYS} days):`);
-					for (const s of status.staleList) {
-						io.writeln(`    - ${s.name} (idle ${s.daysIdle} days, last used ${s.lastActivityAt ?? "never"})`);
+				if (sub === "status") {
+					const status = getCuratorStatus();
+					io.writeln(`Procedural skill curator status:`);
+					io.writeln(`  Total skills: ${status.totalSkills}`);
+					io.writeln(`  Active: ${status.activeSkills}`);
+					io.writeln(`  Stale: ${status.staleSkills}`);
+					io.writeln(`  Archived: ${status.archivedSkills}`);
+					io.writeln(`  Pinned: ${status.pinnedSkills}`);
+					io.writeln(`  Total uses: ${status.totalUses}`);
+					io.writeln(`  Total views: ${status.totalViews}`);
+					if (status.mostUsed) {
+						io.writeln(
+							`  Most used: ${status.mostUsed.name} (${status.mostUsed.useCount}x)`,
+						);
 					}
-				}
-				return;
-			}
-
-			if (sub === "stale") {
-				const stale = listStaleSkills();
-				if (stale.length === 0) {
-					io.writeln("No stale skills.");
+					if (status.staleList.length > 0) {
+						io.writeln(`  Stale skills (idle >= ${STALE_AFTER_DAYS} days):`);
+						for (const s of status.staleList) {
+							io.writeln(
+								`    - ${s.name} (idle ${s.daysIdle} days, last used ${s.lastActivityAt ?? "never"})`,
+							);
+						}
+					}
 					return;
 				}
-				io.writeln("Stale skills:");
-				for (const s of stale) {
-					io.writeln(`  ${s.name} — idle ${s.daysIdle} days (${s.slug})`);
+
+				if (sub === "stale") {
+					const stale = listStaleSkills();
+					if (stale.length === 0) {
+						io.writeln("No stale skills.");
+						return;
+					}
+					io.writeln("Stale skills:");
+					for (const s of stale) {
+						io.writeln(`  ${s.name} — idle ${s.daysIdle} days (${s.slug})`);
+					}
+					return;
 				}
-				return;
-			}
 
-			if (!opts.name) {
-				io.writeErr("Provide --name for this subcommand.");
+				if (!opts.name) {
+					io.writeErr("Provide --name for this subcommand.");
+					ctx.exitCode = 1;
+					return;
+				}
+
+				if (sub === "archive") {
+					const ok = archiveSkill(opts.name);
+					io.writeln(
+						ok ? `Archived: ${opts.name}` : `No active skill: ${opts.name}`,
+					);
+					return;
+				}
+
+				if (sub === "restore") {
+					const ok = restoreSkill(opts.name);
+					io.writeln(
+						ok ? `Restored: ${opts.name}` : `No archived skill: ${opts.name}`,
+					);
+					return;
+				}
+
+				if (sub === "pin") {
+					io.writeErr(
+						"pin/unpin not yet implemented via CLI. Edit .usage.json directly.",
+					);
+					ctx.exitCode = 1;
+					return;
+				}
+
+				if (sub === "unpin") {
+					io.writeErr(
+						"pin/unpin not yet implemented via CLI. Edit .usage.json directly.",
+					);
+					ctx.exitCode = 1;
+					return;
+				}
+
+				if (sub === "prune") {
+					const maxAge = Number(opts["max-age"] ?? 90);
+					const removed = pruneArchivedSkills(maxAge);
+					io.writeln(
+						`Pruned ${removed} archived skill(s) older than ${maxAge} days.`,
+					);
+					return;
+				}
+
+				io.writeErr(`Unknown subcommand: ${sub}`);
 				ctx.exitCode = 1;
-				return;
-			}
+			},
+		);
 
-			if (sub === "archive") {
-				const ok = archiveSkill(opts.name);
-				io.writeln(ok ? `Archived: ${opts.name}` : `No active skill: ${opts.name}`);
-				return;
-			}
-
-			if (sub === "restore") {
-				const ok = restoreSkill(opts.name);
-				io.writeln(ok ? `Restored: ${opts.name}` : `No archived skill: ${opts.name}`);
-				return;
-			}
-
-			if (sub === "pin") {
-				io.writeErr("pin/unpin not yet implemented via CLI. Edit .usage.json directly.");
-				ctx.exitCode = 1;
-				return;
-			}
-
-			if (sub === "unpin") {
-				io.writeErr("pin/unpin not yet implemented via CLI. Edit .usage.json directly.");
-				ctx.exitCode = 1;
-				return;
-			}
-
-			if (sub === "prune") {
-				const maxAge = Number(opts["max-age"] ?? 90);
-				const removed = pruneArchivedSkills(maxAge);
-				io.writeln(`Pruned ${removed} archived skill(s) older than ${maxAge} days.`);
-				return;
-			}
-
-			io.writeErr(`Unknown subcommand: ${sub}`);
-			ctx.exitCode = 1;
+	const localCmd = program
+		.command("local")
+		.description("Run models on this machine with Ollama or LM Studio")
+		.option("--runtime <runtime>", "Runtime to show: ollama or lmstudio")
+		.option("--json", "Output as JSON")
+		.option("--config <dir>", "configuration directory")
+		.action(async () => {
+			const opts = localCmd.opts<{ runtime?: string; json?: boolean }>();
+			const { runLocalCommand } = await import("./commands/local");
+			ctx.exitCode = await runLocalCommand({
+				providerSettingsManager: await createProviderSettingsManager(),
+				runtime: opts.runtime,
+				outputMode: program.opts().json || opts.json ? "json" : "text",
+				interactive: isFullTTY,
+				io,
+			});
 		});
 
 	program
@@ -1127,6 +1214,11 @@ export async function runCli(): Promise<void> {
 		return;
 	}
 
+	if (!(await confirmWorkspaceTrust(args.cwd))) {
+		process.exitCode = 1;
+		return;
+	}
+
 	if (args.worktree) {
 		if (
 			!args.prompt &&
@@ -1201,7 +1293,14 @@ export async function runCli(): Promise<void> {
 			autoApprove: effectiveToolAutoApprove,
 		},
 	};
-	const effectiveMode = resolveStartupMode(args, persistedGlobalSettings);
+	const effectiveMode = resolveStartupMode(args, persistedGlobalSettings, {
+		nonInteractive:
+			!args.interactive &&
+			(!!args.prompt || (!process.stdin.isTTY && stdinHasPipedInput())),
+		toolAutoApprove: effectiveToolAutoApprove,
+		teamPrompt:
+			!!args.prompt && rewriteTeamPrompt(args.prompt).kind === "rewritten",
+	});
 	const effectiveCompactionMode = resolveStartupCompactionMode(
 		args,
 		persistedGlobalSettings,
@@ -1280,7 +1379,7 @@ export async function runCli(): Promise<void> {
 		const providedApiKey = args.key?.trim() || undefined;
 		let apiKey = providedApiKey || persistedApiKey || undefined;
 
-		const isYoloMode = args.mode === "yolo";
+		const isYoloMode = effectiveMode === "yolo";
 		const isZenMode = args.mode === "zen";
 
 		// In headless mode (yolo / json / piped stdin without --tui),
@@ -1333,6 +1432,12 @@ export async function runCli(): Promise<void> {
 			// "default", so they keep falling back to the first catalog entry.
 			if (provider === "cline") {
 				providerDefaultModelId = resolvedProviderConfig?.modelId || undefined;
+				// A new user has no saved model: start on the first free one.
+				if (!args.model && !selectedProviderSettings?.model) {
+					providerDefaultModelId =
+						(await coreServer.resolveClineDefaultModelId()) ||
+						providerDefaultModelId;
+				}
 			}
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);

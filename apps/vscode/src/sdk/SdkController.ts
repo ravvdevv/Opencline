@@ -22,7 +22,9 @@ import {
 	setTelemetryOptOutGlobally,
 	type UserInstructionConfigService,
 } from "@cline/core"
+import { loadCloudModels } from "@cline/core/cloud"
 import { formatDisplayUserInput, type RemoteConfig, type RemoteConfigBundle } from "@cline/shared"
+import { isWorkspaceTrusted, trustWorkspace } from "@cline/shared/storage"
 import type { ApiConfiguration } from "@shared/api"
 import type { ChatContent } from "@shared/ChatContent"
 import { CLINE_ACCOUNT_AUTH_ERROR_MESSAGE } from "@shared/ClineAccount"
@@ -35,8 +37,10 @@ import type { Settings } from "@shared/storage/state-keys"
 import type { Mode } from "@shared/storage/types"
 import type { TelemetrySetting } from "@shared/TelemetrySetting"
 import type { ClineCheckpointRestore } from "@shared/WebviewMessage"
+import { ClineEnv } from "@/config"
+import { HookDiscoveryCache } from "@/core/hooks/HookDiscoveryCache"
 import { parseMentions } from "@/core/mentions"
-import { ensureMcpServersDirectoryExists } from "@/core/storage/disk"
+import { ensureMcpServersDirectoryExists, getWindowWorkspaceRoots } from "@/core/storage/disk"
 import { clearSdkRemoteConfig, refreshSdkRemoteConfig } from "@/core/storage/remote-config/sdk-refresh"
 import { StateManager } from "@/core/storage/StateManager"
 import { WorkspaceRootManager } from "@/core/workspace/WorkspaceRootManager"
@@ -52,6 +56,7 @@ import { McpHub } from "@/services/mcp/McpHub"
 import { telemetryService } from "@/services/telemetry"
 import type { ClineExtensionContext } from "@/shared/cline"
 import { toLegacyApiProvider } from "@/shared/model-catalog/provider-helpers"
+import { fetch } from "@/shared/net"
 import { ShowMessageRequest, ShowMessageType } from "@/shared/proto/host/window"
 import { Logger } from "@/shared/services/Logger"
 import { resolveDataDirFromEnv } from "@/shared/storage/storage-context"
@@ -729,6 +734,14 @@ export class Controller {
 			telemetry: this.sdkTelemetry.telemetry,
 			pendingStartsDir: path.join(resolveDataDirFromEnv(), "cloud-pending-starts"),
 			getAccountScope,
+			loadCloudModels: () =>
+				loadCloudModels(ClineEnv.config().apiBaseUrl, {
+					isOrganizationSession: !!this.authService.getActiveOrganizationId(),
+					fetchImpl: fetch,
+				}),
+			// ClinePass bills the personal account; organization cloud sessions don't get it.
+			checkClinePassSubscription: async () =>
+				this.authService.getActiveOrganizationId() ? false : this.accountService.fetchClinePassSubscribedRPC(),
 		})
 		// Every account change, whichever path requests it, tears down the
 		// previous account's cloud task and connections first and holds cloud
@@ -1527,6 +1540,28 @@ export class Controller {
 		this.postStateToWebview().catch(() => {})
 	}
 
+	/**
+	 * The first open folder that is not on the allow list. Hooks load from every
+	 * folder in the window, so each one is asked about in turn.
+	 */
+	private async getUntrustedWorkspacePath(): Promise<string | undefined> {
+		const folders = await getWindowWorkspaceRoots()
+		return (folders.length > 0 ? folders : [await this.getWorkspaceRoot()]).find((folder) => !isWorkspaceTrusted(folder))
+	}
+
+	/**
+	 * Adds the folder the trust view asked about to the allow list shared with
+	 * the CLI and desktop app. A click that arrives after the view has moved on
+	 * to another folder is ignored, so nothing is trusted unseen.
+	 */
+	async trustCurrentWorkspace(folder: string): Promise<void> {
+		if (folder === (await this.getUntrustedWorkspacePath())) {
+			trustWorkspace(folder)
+			HookDiscoveryCache.getInstance().invalidateAll()
+		}
+		await this.postStateToWebview()
+	}
+
 	// ---- Task lifecycle ----
 
 	async initTask(
@@ -1551,6 +1586,11 @@ export class Controller {
 			await this.waitForInitialRemoteConfig()
 			this.pendingStartRetry = undefined
 			return startCloudTask()
+		}
+		// The webview asks for trust in place of the chat; this covers the entry
+		// points that skip it, such as editor commands.
+		if (await this.getUntrustedWorkspacePath()) {
+			return undefined
 		}
 		await this.waitForInitialRemoteConfig()
 		// A new task is starting — the agent is about to stream.
@@ -1765,6 +1805,18 @@ export class Controller {
 		files?: string[]
 		restoreWorkspace?: boolean
 	}): Promise<void> {
+		// Reads the mode setting and replaces the session outside the rebuild
+		// lock; tracking it makes a concurrent mode toggle wait for the result.
+		await this.sessions.trackSessionStart(() => this.performEditMessageAndRegenerate(input))
+	}
+
+	private async performEditMessageAndRegenerate(input: {
+		messageTs: number
+		text: string
+		images?: string[]
+		files?: string[]
+		restoreWorkspace?: boolean
+	}): Promise<void> {
 		const editedText = input.text.trim()
 		if (!editedText && (input.images?.length ?? 0) === 0 && (input.files?.length ?? 0) === 0) {
 			throw new Error("Edited message cannot be empty")
@@ -1918,6 +1970,15 @@ export class Controller {
 	}
 
 	async restoreCheckpoint(input: { checkpointRunCount: number; restoreType: ClineCheckpointRestore }): Promise<void> {
+		// Reads the mode setting and swaps the session outside the rebuild lock;
+		// tracking it makes a concurrent mode toggle wait for the result.
+		await this.sessions.trackSessionStart(() => this.performRestoreCheckpoint(input))
+	}
+
+	private async performRestoreCheckpoint(input: {
+		checkpointRunCount: number
+		restoreType: ClineCheckpointRestore
+	}): Promise<void> {
 		const restoreMessages = input.restoreType === "task" || input.restoreType === "taskAndWorkspace"
 		const restoreWorkspace = input.restoreType === "workspace" || input.restoreType === "taskAndWorkspace"
 		const checkpointRunCount = Number(input.checkpointRunCount)
@@ -2191,7 +2252,7 @@ export class Controller {
 	// ---- Telemetry ----
 
 	async updateTelemetrySetting(telemetrySetting: TelemetrySetting): Promise<void> {
-		setTelemetryOptOutGlobally(telemetrySetting === "disabled", { telemetry: this.sdkTelemetry.telemetry })
+		setTelemetryOptOutGlobally(telemetrySetting === "disabled")
 		// Mirror to StateManager for existing VS Code services during the transition.
 		this.stateManager.setGlobalState("telemetrySetting", telemetrySetting)
 		await this.postStateToWebview()
@@ -2414,6 +2475,10 @@ export class Controller {
 
 	resolveCloudSessionStatuses(sessionIds: Iterable<string>) {
 		return this.cloud.resolveStatuses(sessionIds)
+	}
+
+	refreshClinePassSubscription(): Promise<void> {
+		return this.cloud.refreshClinePassSubscription()
 	}
 
 	invalidateTaskHistoryCache(): void {
@@ -2644,6 +2709,8 @@ export class Controller {
 				}
 			}
 
+			const untrustedWorkspacePath = await this.getUntrustedWorkspacePath()
+
 			// Stamp the snapshot with the current epoch and a fresh monotonic version, sampled
 			// from the SAME counter that stamps messages. This lets the webview ignore stale
 			// out-of-order state pushes and fence traffic from a previous task/render. Sampled
@@ -2667,6 +2734,7 @@ export class Controller {
 			const currentCloudTask = this.cloud.getCurrentTaskInfo()
 			return {
 				...state,
+				untrustedWorkspacePath,
 				currentTaskItem: snapshotTask?.taskId
 					? processedTaskHistory.find((item) => item.id === snapshotTask.taskId)
 					: undefined,
@@ -2678,6 +2746,8 @@ export class Controller {
 				cloudTaskTarget: isCloudSessionsFeatureEnabled() ? this.cloudTaskTarget.view() : undefined,
 				currentCloudTask,
 				cloudModelId: isCloudSessionsFeatureEnabled() || currentCloudTask ? this.cloud.getCloudModelId() : undefined,
+				nextCloudModelId: isCloudSessionsFeatureEnabled() || currentCloudTask ? this.cloud.nextCloudModelId() : undefined,
+				clinePassSubscribed: isCloudSessionsFeatureEnabled() ? this.cloud.clinePassSubscribed() : undefined,
 				stateVersion: minter.nextSeq(),
 				epoch: minter.epoch,
 			}

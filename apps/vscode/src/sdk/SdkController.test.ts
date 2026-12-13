@@ -41,6 +41,22 @@ vi.mock("@core/controller/state/getStateToPostToWebview", () => ({
 	getStateToPostToWebview: buildBaseStateMock,
 }))
 
+const { isWorkspaceTrustedMock, trustWorkspaceMock, getWindowWorkspaceRootsMock } = vi.hoisted(() => ({
+	isWorkspaceTrustedMock: vi.fn(() => true),
+	trustWorkspaceMock: vi.fn(),
+	getWindowWorkspaceRootsMock: vi.fn(async () => ["/workspace"]),
+}))
+vi.mock("@cline/shared/storage", async (importOriginal) => ({
+	...(await importOriginal<typeof import("@cline/shared/storage")>()),
+	isWorkspaceTrusted: isWorkspaceTrustedMock,
+	trustWorkspace: trustWorkspaceMock,
+}))
+vi.mock("@/core/storage/disk", async (importOriginal) => ({
+	...(await importOriginal<typeof import("@/core/storage/disk")>()),
+	getWindowWorkspaceRoots: getWindowWorkspaceRootsMock,
+}))
+const getUntrustedWorkspacePath = SdkController.prototype["getUntrustedWorkspacePath"]
+
 describe("SDK remote-config coordination", () => {
 	it("posts the current remote-config revision to the webview", async () => {
 		const controller = {
@@ -61,6 +77,7 @@ describe("SDK remote-config coordination", () => {
 			cloud: { getCurrentTaskInfo: () => undefined },
 			turnStateTracker: { get: () => undefined },
 			messageTranslatorState: { getMinter: () => ({ epoch: 1, nextSeq: () => 1 }) },
+			getUntrustedWorkspacePath,
 		}
 
 		await SdkController.prototype.getStateToPostToWebview.call(controller as never)
@@ -95,9 +112,15 @@ describe("SDK remote-config coordination", () => {
 				},
 			},
 			sessions: { getActiveSession: () => undefined },
-			cloud: { getCurrentTaskInfo: () => undefined, getCloudModelId: () => "cloud-model" },
+			cloud: {
+				getCurrentTaskInfo: () => undefined,
+				getCloudModelId: () => "cloud-model",
+				nextCloudModelId: () => "cloud-model",
+				clinePassSubscribed: () => undefined,
+			},
 			turnStateTracker: { get: () => undefined },
 			messageTranslatorState: { getMinter: () => minter },
+			getUntrustedWorkspacePath,
 			getStateToPostToWebview: SdkController.prototype.getStateToPostToWebview,
 		}
 
@@ -275,6 +298,7 @@ describe("SDK remote-config coordination", () => {
 			turnStateTracker: { set: vi.fn() },
 			messageTranslatorState: { clearTurnOutcome: vi.fn() },
 			taskStart: { initTask },
+			getUntrustedWorkspacePath,
 		}
 
 		const taskPromise = SdkController.prototype.initTask.call(controller as never, "start immediately")
@@ -288,6 +312,33 @@ describe("SDK remote-config coordination", () => {
 		expect(taskId).toBe("task-id")
 		expect(events).toEqual(["policy", "task"])
 		expect(initTask).toHaveBeenCalledWith("start immediately", undefined, undefined, undefined, undefined)
+	})
+
+	it("does not start a task while any open folder is not trusted", async () => {
+		getWindowWorkspaceRootsMock.mockResolvedValueOnce(["/first", "/second"])
+		isWorkspaceTrustedMock.mockReturnValueOnce(true).mockReturnValueOnce(false)
+		const initTask = vi.fn(async () => "task-id")
+		const controller = { taskStart: { initTask }, getUntrustedWorkspacePath }
+
+		await expect(SdkController.prototype.initTask.call(controller as never, "start")).resolves.toBeUndefined()
+		expect(initTask).not.toHaveBeenCalled()
+		expect(isWorkspaceTrustedMock).toHaveBeenLastCalledWith("/second")
+	})
+
+	it("only trusts the folder the trust view showed", async () => {
+		const controller = { getUntrustedWorkspacePath, postStateToWebview: vi.fn() }
+		const trust = (folder: string) => {
+			getWindowWorkspaceRootsMock.mockResolvedValueOnce(["/first", "/second"])
+			isWorkspaceTrustedMock.mockReturnValueOnce(true).mockReturnValueOnce(false)
+			return SdkController.prototype.trustCurrentWorkspace.call(controller as never, folder)
+		}
+
+		// A second click sent while the view still showed the first folder.
+		await trust("/first")
+		expect(trustWorkspaceMock).not.toHaveBeenCalled()
+
+		await trust("/second")
+		expect(trustWorkspaceMock).toHaveBeenCalledWith("/second")
 	})
 
 	describe("after a Cline sign-in error offers to retry a prompt", () => {
@@ -562,9 +613,11 @@ describe("hasWorkspaceCheckpointForMessage", () => {
 		const readLiveMessages = vi.fn().mockResolvedValue(sdkMessages)
 		const readMessages = vi.fn().mockResolvedValue(sdkMessages.slice(0, 2))
 		const restore = vi.fn().mockRejectedValue(new Error("stop at restore"))
-		const controller = {
+		// The prototype supplies the private implementation the public method delegates to.
+		const controller = Object.assign(Object.create(SdkController.prototype), {
 			task: { taskId: "task-a", messageStateHandler: { getClineMessages: () => messages } },
 			sessions: {
+				trackSessionStart: (operation: () => Promise<unknown>) => operation(),
 				getActiveSession: () => ({
 					sessionId: "task-a",
 					isRunning: false,
@@ -584,7 +637,7 @@ describe("hasWorkspaceCheckpointForMessage", () => {
 			stateManager: { getGlobalSettingsKey: () => "act" },
 			sessionConfigBuilder: { build: async () => ({ providerId: "anthropic", apiKey: "key", modelId: "model" }) },
 			resolveContextMentions: async (text: string) => text,
-		}
+		})
 
 		await expect(SdkController.prototype.hasWorkspaceCheckpointForMessage.call(controller as never, 3)).resolves.toBe(true)
 		await expect(
@@ -596,6 +649,68 @@ describe("hasWorkspaceCheckpointForMessage", () => {
 		).rejects.toThrow("stop at restore")
 		expect(restore).toHaveBeenCalledWith(expect.objectContaining({ sessionId: "task-a", checkpointRunCount: 2 }))
 		expect(readMessages).not.toHaveBeenCalled()
+	})
+
+	it("runs message edits and checkpoint restores inside a tracked session start", async () => {
+		// Both read the mode setting and swap the session outside the rebuild
+		// lock, so a mode toggle must be able to wait for them to finish.
+		let tracking = false
+		const trackedRestores: boolean[] = []
+		const restore = vi.fn(async () => {
+			trackedRestores.push(tracking)
+			throw new Error("stop at restore")
+		})
+		const restoreActiveSession = vi.fn(async () => {
+			trackedRestores.push(tracking)
+			return {}
+		})
+		const controller = Object.assign(Object.create(SdkController.prototype), {
+			task: { taskId: "task-a", messageStateHandler: { getClineMessages: () => messages } },
+			sessions: {
+				trackSessionStart: async (operation: () => Promise<unknown>) => {
+					tracking = true
+					try {
+						return await operation()
+					} finally {
+						tracking = false
+					}
+				},
+				restoreActiveSession,
+				getActiveSession: () => ({
+					sessionId: "task-a",
+					isRunning: false,
+					sdkHost: {
+						get: async () => ({
+							cwd: "C:/work",
+							metadata: { checkpoint: { history: [{ ref: "checkpoint-b", createdAt: 1, runCount: 2 }] } },
+						}),
+						readLiveMessages: vi.fn().mockResolvedValue(sdkMessages),
+						readMessages: vi.fn().mockResolvedValue(sdkMessages),
+						restore,
+					},
+				}),
+			},
+			taskHistory: { findHistoryItem: async () => undefined },
+			getWorkspaceRoot: async () => "C:/work",
+			stateManager: { getGlobalSettingsKey: () => "act" },
+			sessionConfigBuilder: { build: async () => ({ providerId: "anthropic", apiKey: "key", modelId: "model" }) },
+			resolveContextMentions: async (text: string) => text,
+			postStateToWebview: async () => undefined,
+		})
+
+		await expect(
+			SdkController.prototype.editMessageAndRegenerate.call(controller as never, {
+				messageTs: 3,
+				text: "continue, edited",
+				restoreWorkspace: true,
+			}),
+		).rejects.toThrow("stop at restore")
+		await SdkController.prototype.restoreCheckpoint.call(controller as never, {
+			checkpointRunCount: 2,
+			restoreType: "workspace",
+		})
+
+		expect(trackedRestores).toEqual([true, true])
 	})
 
 	it("uses and disposes a temporary host for a history task", async () => {
@@ -799,11 +914,16 @@ describe("cloud tasks stay in the cloud", () => {
 
 	it("refuses to rebuild a cloud task's conversation as a local session", async () => {
 		const startNewSession = vi.fn()
-		const controller = {
+		// The prototype supplies the private implementation the public method delegates to.
+		const controller = Object.assign(Object.create(SdkController.prototype), {
 			task: { taskId: "ses-cloud", messageStateHandler: { getClineMessages: () => [] } },
-			sessions: { getActiveSession: () => undefined, startNewSession },
+			sessions: {
+				getActiveSession: () => undefined,
+				startNewSession,
+				trackSessionStart: (operation: () => Promise<unknown>) => operation(),
+			},
 			stateManager,
-		}
+		})
 
 		await expect(
 			SdkController.prototype.editMessageAndRegenerate.call(controller as never, { messageTs: 1, text: "edited" }),

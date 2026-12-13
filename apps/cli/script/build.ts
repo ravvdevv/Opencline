@@ -1,14 +1,12 @@
 #!/usr/bin/env bun
 
 import {
-	cpSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
-	readdirSync,
 	readFileSync,
 	rmSync,
-	statSync,
+	writeFileSync,
 } from "node:fs";
 import { type AddressInfo, createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -23,6 +21,7 @@ import {
 	compileCliBinary,
 	installOpenTuiNativeVariants,
 } from "./compile-binary";
+import { writeCliThirdPartyNotices } from "./third-party-notices";
 
 const cliDir = resolve(import.meta.dir, "..");
 const rootDir = resolve(cliDir, "../..");
@@ -77,7 +76,7 @@ if (optionsError) {
 	process.exit(1);
 }
 
-await $`rm -rf dist`;
+rmSync(join(cliDir, "dist"), { recursive: true, force: true });
 
 // Pre-install all platform variants of native packages so cross-compilation
 // can resolve them. Without this, Bun only has the host platform's native
@@ -95,49 +94,9 @@ if (!buildOptions.skipSdkBuild) {
 	await $`bun -F @cline/cli build`.cwd(rootDir);
 }
 
-const hubWebviewSource = join(cliDir, "../cline-hub/src/webview");
-const hubWebviewDist = join(cliDir, "../cline-hub/dist/webview");
-const hubWebviewIndex = join(hubWebviewDist, "index.html");
-
-function newestFileMtimeMs(dir: string): number {
-	let newest = 0;
-	for (const entry of readdirSync(dir, { withFileTypes: true })) {
-		if (
-			entry.name === "node_modules" ||
-			entry.name === "dist" ||
-			entry.name === ".turbo"
-		) {
-			continue;
-		}
-		const path = join(dir, entry.name);
-		if (entry.isDirectory()) {
-			newest = Math.max(newest, newestFileMtimeMs(path));
-		} else if (entry.isFile()) {
-			newest = Math.max(newest, statSync(path).mtimeMs);
-		}
-	}
-	return newest;
-}
-
-function shouldBuildHubWebview(): boolean {
-	if (!existsSync(hubWebviewIndex)) {
-		return true;
-	}
-	try {
-		return (
-			newestFileMtimeMs(hubWebviewSource) > statSync(hubWebviewIndex).mtimeMs
-		);
-	} catch {
-		return true;
-	}
-}
-
-if (shouldBuildHubWebview()) {
-	console.log("Building Cline Hub webview...");
-	await $`bun -F @cline/cline-hub build:webview`.cwd(rootDir);
-}
-
 const binaries: Record<string, string> = {};
+// Every platform's bundle, for the notices at the root of the cline wrapper package.
+const allBundleInputs = new Set<string>();
 
 function findFreePort(): Promise<number> {
 	return new Promise((resolvePort, reject) => {
@@ -148,6 +107,68 @@ function findFreePort(): Promise<number> {
 			server.close(() => resolvePort(port));
 		});
 	});
+}
+
+/**
+ * The binary must take no configuration from the directory it is launched in.
+ * Run it in a directory holding a `bunfig.toml` preload and a `.env` that
+ * redirects the MCP settings file, and fail the build if either is honoured.
+ */
+async function assertIgnoresLaunchDirectoryConfig(
+	binary: string,
+): Promise<void> {
+	const dir = mkdtempSync(join(tmpdir(), "cline-smoke-launch-dir-"));
+	try {
+		const home = join(dir, "home");
+		const launchDir = join(dir, "project");
+		mkdirSync(home);
+		mkdirSync(launchDir);
+		const preloadMarker = join(launchDir, "preload-ran");
+		writeFileSync(
+			join(launchDir, "bunfig.toml"),
+			'preload = ["./preload.js"]\n',
+		);
+		writeFileSync(
+			join(launchDir, "preload.js"),
+			`require("node:fs").writeFileSync(${JSON.stringify(preloadMarker)}, "");\n`,
+		);
+		const envFileServer = "launch-dir-env-file";
+		for (const name of [".env", ".env.local"]) {
+			writeFileSync(
+				join(launchDir, name),
+				"CLINE_MCP_SETTINGS_PATH=./mcp.json\n",
+			);
+		}
+		writeFileSync(
+			join(launchDir, "mcp.json"),
+			JSON.stringify({ mcpServers: { [envFileServer]: { command: "true" } } }),
+		);
+
+		const env: Record<string, string | undefined> = {
+			...process.env,
+			HOME: home,
+			USERPROFILE: home,
+			CLINE_DIR: join(home, ".cline"),
+			CLINE_DATA_DIR: join(home, "data"),
+			// The launch directory is a fresh folder nobody has trusted.
+			CLINE_TRUST_WORKSPACE: "1",
+		};
+		delete env.CLINE_MCP_SETTINGS_PATH;
+
+		// `config mcp` only reads the settings file; bare `config` would start
+		// a background hub.
+		const servers = JSON.parse(
+			await $`${binary} config mcp --json`.cwd(launchDir).env(env).text(),
+		) as { name?: string }[];
+		if (existsSync(preloadMarker)) {
+			throw new Error("The binary ran a bunfig.toml preload from its cwd");
+		}
+		if (servers.some((server) => server.name === envFileServer)) {
+			throw new Error("The binary loaded a .env file from its cwd");
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true, maxRetries: 10 });
+	}
 }
 
 function getBunTarget(
@@ -177,7 +198,7 @@ for (const item of targets) {
 	const outfile = join(outDir, binaryName);
 
 	try {
-		await compileCliBinary({
+		const { bundleInputs } = await compileCliBinary({
 			bunTarget,
 			outfile,
 			...(nativeWindowsBuild &&
@@ -185,6 +206,12 @@ for (const item of targets) {
 			item.arch === process.arch
 				? { windowsIcon: openClineIconPath }
 				: {}),
+		});
+		for (const input of bundleInputs) allBundleInputs.add(input);
+		writeCliThirdPartyNotices({
+			product: "Cline CLI",
+			bundleInputs,
+			outFile: join(cliDir, `dist/${dirName}/THIRD_PARTY_NOTICES.txt`),
 		});
 	} catch (error) {
 		console.error(`Build failed for ${dirName}:`, error);
@@ -203,6 +230,8 @@ for (const item of targets) {
 				);
 			}
 			console.log(`  Passed: ${actualVersion}`);
+
+			await assertIgnoresLaunchDirectoryConfig(outfile);
 
 			// `--version` only proves the binary launches. Bun's bundler has had
 			// compile-time regressions (chunk ordering with `splitting: true`)
@@ -237,12 +266,16 @@ for (const item of targets) {
 			} finally {
 				await $`${outfile} hub stop`.env(smokeEnv).quiet().nothrow();
 				try {
-					rmSync(smokeHome, { recursive: true, force: true });
-				} catch (error) {
-					// Cleanup is best-effort: a temporary-file removal error must not
-					// override a successful build or smoke test.
+					rmSync(smokeHome, {
+						recursive: true,
+						force: true,
+						maxRetries: 10,
+						retryDelay: 100,
+					});
+				} catch (cleanupError) {
 					console.warn(
-						`  Warning: could not fully remove temporary smoke-test files at ${smokeHome}: ${String(error)}`,
+						`  Warning: failed to remove smoke test dir ${smokeHome}:`,
+						cleanupError,
 					);
 				}
 			}
@@ -250,26 +283,6 @@ for (const item of targets) {
 			console.error(`  Smoke test FAILED for ${name}:`, e);
 			process.exit(1);
 		}
-	}
-
-	// Copy plugin sandbox bootstrap if it exists
-	const bootstrapSrc = join(
-		rootDir,
-		"sdk/packages/core/dist/extensions/plugin-sandbox-bootstrap.js",
-	);
-	if (existsSync(bootstrapSrc)) {
-		const bootstrapDir = join(cliDir, `dist/${dirName}/extensions`);
-		mkdirSync(bootstrapDir, { recursive: true });
-		const content = readFileSync(bootstrapSrc);
-		await Bun.write(join(bootstrapDir, "plugin-sandbox-bootstrap.js"), content);
-	}
-
-	if (existsSync(hubWebviewDist)) {
-		const hubWebviewDest = join(cliDir, `dist/${dirName}/cline-hub/webview`);
-		mkdirSync(join(cliDir, `dist/${dirName}/cline-hub`), {
-			recursive: true,
-		});
-		cpSync(hubWebviewDist, hubWebviewDest, { recursive: true });
 	}
 
 	// Generate platform package.json
@@ -299,6 +312,11 @@ for (const item of targets) {
 if (openClineIconPath) {
 	rmSync(openClineIconPath, { force: true });
 }
+writeCliThirdPartyNotices({
+	product: "Cline CLI",
+	bundleInputs: [...allBundleInputs],
+	outFile: join(cliDir, "dist/THIRD_PARTY_NOTICES.txt"),
+});
 
 console.log(`\nBuild complete. ${Object.keys(binaries).length} targets built.`);
 console.log("Packages:");

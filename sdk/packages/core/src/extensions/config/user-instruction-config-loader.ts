@@ -61,8 +61,6 @@ export interface SkillConfig {
 		type: "agent-plugin";
 		pluginName: string;
 		pluginRoot: string;
-		skillRoot: string;
-		filePath: string;
 	};
 }
 
@@ -664,8 +662,6 @@ export function createSkillsConfigDefinition(
 					type: "agent-plugin",
 					pluginName: agentPluginSkill.pluginName,
 					pluginRoot: agentPluginSkill.pluginRoot,
-					skillRoot: agentPluginSkill.directoryPath,
-					filePath: agentPluginSkill.filePath,
 				},
 			};
 		},
