@@ -782,6 +782,99 @@ export async function runCli(): Promise<void> {
 				return;
 			}
 			io.writeErr(`Unknown subcommand: ${sub}`);
+		});
+	program
+		.command("skill-curator")
+		.description("Curator for procedural skills: status, archive, restore, prune")
+		.argument("[subcommand]", "status | archive | restore | prune | pin | unpin")
+		.option("--name <name>", "Skill name (for archive/restore/pin/unpin)")
+		.option("--days <n>", "Days of inactivity before stale (default 30)", "30")
+		.option("--max-age <n>", "Max age days for prune (default 90)", "90")
+		.action(async (subcommand: string | undefined, opts: { name?: string; days?: string; "max-age"?: string }, cmd: Command) => {
+			const {
+				getCuratorStatus,
+				listStaleSkills,
+				archiveSkill,
+				restoreSkill,
+				pruneArchivedSkills,
+				STALE_AFTER_DAYS,
+			} = await import("./runtime/skill-memory");
+			ctx.exitCode = 0;
+			const sub = (subcommand ?? cmd.args[0] ?? "status").toLowerCase();
+
+			if (sub === "status") {
+				const status = getCuratorStatus();
+				io.writeln(`Procedural skill curator status:`);
+				io.writeln(`  Total skills: ${status.totalSkills}`);
+				io.writeln(`  Active: ${status.activeSkills}`);
+				io.writeln(`  Stale: ${status.staleSkills}`);
+				io.writeln(`  Archived: ${status.archivedSkills}`);
+				io.writeln(`  Pinned: ${status.pinnedSkills}`);
+				io.writeln(`  Total uses: ${status.totalUses}`);
+				io.writeln(`  Total views: ${status.totalViews}`);
+				if (status.mostUsed) {
+					io.writeln(`  Most used: ${status.mostUsed.name} (${status.mostUsed.useCount}x)`);
+				}
+				if (status.staleList.length > 0) {
+					io.writeln(`  Stale skills (idle >= ${STALE_AFTER_DAYS} days):`);
+					for (const s of status.staleList) {
+						io.writeln(`    - ${s.name} (idle ${s.daysIdle} days, last used ${s.lastActivityAt ?? "never"})`);
+					}
+				}
+				return;
+			}
+
+			if (sub === "stale") {
+				const stale = listStaleSkills();
+				if (stale.length === 0) {
+					io.writeln("No stale skills.");
+					return;
+				}
+				io.writeln("Stale skills:");
+				for (const s of stale) {
+					io.writeln(`  ${s.name} — idle ${s.daysIdle} days (${s.slug})`);
+				}
+				return;
+			}
+
+			if (!opts.name) {
+				io.writeErr("Provide --name for this subcommand.");
+				ctx.exitCode = 1;
+				return;
+			}
+
+			if (sub === "archive") {
+				const ok = archiveSkill(opts.name);
+				io.writeln(ok ? `Archived: ${opts.name}` : `No active skill: ${opts.name}`);
+				return;
+			}
+
+			if (sub === "restore") {
+				const ok = restoreSkill(opts.name);
+				io.writeln(ok ? `Restored: ${opts.name}` : `No archived skill: ${opts.name}`);
+				return;
+			}
+
+			if (sub === "pin") {
+				io.writeErr("pin/unpin not yet implemented via CLI. Edit .usage.json directly.");
+				ctx.exitCode = 1;
+				return;
+			}
+
+			if (sub === "unpin") {
+				io.writeErr("pin/unpin not yet implemented via CLI. Edit .usage.json directly.");
+				ctx.exitCode = 1;
+				return;
+			}
+
+			if (sub === "prune") {
+				const maxAge = Number(opts["max-age"] ?? 90);
+				const removed = pruneArchivedSkills(maxAge);
+				io.writeln(`Pruned ${removed} archived skill(s) older than ${maxAge} days.`);
+				return;
+			}
+
+			io.writeErr(`Unknown subcommand: ${sub}`);
 			ctx.exitCode = 1;
 		});
 
